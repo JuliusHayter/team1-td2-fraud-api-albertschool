@@ -1,10 +1,12 @@
-"""Service de scoring : GET /health, POST /predict, POST /events.
+"""Service de scoring : GET /health, POST /predict, POST /events, POST /pubsub.
 
 Le modèle et les compteurs journaliers sont chargés une fois par worker, au démarrage.
 """
 
 from __future__ import annotations
 
+import base64
+import json
 import os
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -12,8 +14,8 @@ from time import perf_counter
 
 import numpy as np
 import psutil
-from fastapi import FastAPI, Request
-from pydantic import BaseModel, ConfigDict, Field
+from fastapi import FastAPI, Request, Response
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 import features as ft
 import scoring
@@ -45,6 +47,19 @@ class PredictResponse(BaseModel):
     scores: list[ScoredTransaction]
     timings_ms: dict[str, float]
     worker_pid: int
+
+
+class PushMessage(BaseModel):
+    data: str
+    messageId: str
+    publishTime: str | None = None
+    attributes: dict[str, str] = {}
+
+
+class PushEnvelope(BaseModel):
+    message: PushMessage
+    subscription: str
+    deliveryAttempt: int | None = None
 
 
 @asynccontextmanager
@@ -115,3 +130,42 @@ def predict(req: PredictRequest, request: Request) -> PredictResponse:
 def events(req: PredictRequest, request: Request) -> PredictResponse:
     """Score puis enregistre les transactions dans les compteurs du worker (flux)."""
     return _predict(req, request, record=True)
+
+
+def _log(severity: str, message: str, **fields) -> None:
+    """Une ligne JSON sur stdout : Cloud Logging la range dans jsonPayload."""
+    print(json.dumps({"severity": severity, "message": message, **fields}), flush=True)
+
+
+@app.post("/pubsub", status_code=204)
+def pubsub(envelope: PushEnvelope, request: Request) -> Response:
+    """Abonnement push : score une transaction, acquitte (204) seulement après le log.
+
+    Tout code hors 2xx fait relivrer le message par Pub/Sub ; après 5 échecs, il part en file
+    de messages morts. Rien n'est enregistré : une nouvelle livraison donne le même score.
+    """
+    attempt = envelope.deliveryAttempt
+    payload = None
+    try:
+        # 1. Décoder message.data (base64) puis lire le JSON.
+        payload = json.loads(base64.b64decode(envelope.message.data, validate=True))
+        # 2. Valider la transaction (TX_AMOUNT > 0, champs présents...).
+        tx = Transaction.model_validate(payload)
+    except (ValueError, ValidationError) as exc:
+        tx_id = payload.get("TX_ID", payload.get("tx_id")) if isinstance(payload, dict) else None
+        _log(
+            "ERROR",
+            "rejected",
+            tx_id=tx_id,
+            message_id=envelope.message.messageId,
+            delivery_attempt=attempt,
+            error=str(exc).splitlines()[0],
+        )
+        return Response(status_code=422)
+
+    # 3. Scorer sans enregistrer dans les compteurs, comme /predict.
+    result = _predict(PredictRequest(transactions=[tx]), request, record=False)
+    # 4. Une ligne de log par message.
+    _log("INFO", "scored", tx_id=tx.tx_id, score=result.scores[0].score, delivery_attempt=attempt)
+    # 5. Acquitter, seulement maintenant.
+    return Response(status_code=204)
