@@ -1,0 +1,17 @@
+.git
+.gitignore
+.venv
+__pycache__
+*.pyc
+.ipynb_checkpoints
+.DS_Store
+.python-version
+data
+results
+notebooks
+scripts
+*.prof
+*.pptx
+Dockerfile
+.dockerignore
+README.md

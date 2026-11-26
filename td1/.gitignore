@@ -1,0 +1,5 @@
+# TD1 : les données se téléchargent avec scripts/setup.sh (contrôle : data/CHECKSUMS.sha256)
+data/*.parquet
+!results/
+*.prof
+.ipynb_checkpoints/
